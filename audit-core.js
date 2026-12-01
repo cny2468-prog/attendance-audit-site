@@ -142,7 +142,9 @@
     while (d <= limit && out.length < 370) { out.push(d.toISOString().slice(0, 10)); d.setUTCDate(d.getUTCDate() + 1); }
     return out;
   }
-  const schoolDates = dates => dates.filter(value => { const day = new Date(`${value}T00:00:00Z`).getUTCDay(); return day !== 0 && day !== 6; });
+  // School closure confirmed by the school; keep dates specific to their year.
+  const SCHOOL_CLOSURES = new Set(['2026-11-19']);
+  const schoolDates = dates => dates.filter(value => { const day = new Date(`${value}T00:00:00Z`).getUTCDay(); return day !== 0 && day !== 6 && !SCHOOL_CLOSURES.has(value); });
 
   function parseAbsence(workbook, XLSX) {
     const records = [];
@@ -153,7 +155,7 @@
       for (let i = h + 1; i < rows.length; i++) {
         const r = rows[i], name = clean(r[ix('성명')]), no = clean(r[ix('번호')]), cat = category(r[ix('결석신고구분')]);
         if (!name || !cat) continue;
-        for (const d of expandRange(r[ix('결석기간')])) records.push({ no, name, date: d, category: cat, sourceRow: i + 1 });
+        for (const d of schoolDates(expandRange(r[ix('결석기간')]))) records.push({ no, name, date: d, category: cat, sourceRow: i + 1 });
       }
     }
     return records;
@@ -238,7 +240,7 @@
       const head = rows[absenceHeader].map(clean), ix = key => head.findIndex(v => v.includes(key)), records = [];
       for (const r of rows.slice(absenceHeader + 1)) {
         const name = clean(r[ix('성명')]), no = clean(r[ix('번호')]), cat = category(r[ix('결석신고구분')]);
-        if (name && cat) for (const d of expandRange(r[ix('결석기간')])) records.push({ no, name, date: d, category: cat });
+        if (name && cat) for (const d of schoolDates(expandRange(r[ix('결석기간')]))) records.push({ no, name, date: d, category: cat });
       }
       return { type: 'absence', records };
     }
