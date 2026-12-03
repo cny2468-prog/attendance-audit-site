@@ -12,3 +12,4 @@ jobs:
           node-version: '22'
       - run: node tests/pdf-columns.cjs
       - run: node tests/school-days.cjs
+      - run: node tests/monthly-merges.cjs

@@ -45,7 +45,10 @@
   }
 
   function workbookRows(workbook, XLSX) {
-    return workbook.SheetNames.map(name => ({ name, rows: XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, defval: null, raw: false }) }));
+    return workbook.SheetNames.map(name => {
+      const sheet = workbook.Sheets[name];
+      return { name, rows: XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null, raw: false }), merges: sheet['!merges'] || [], rowOffset: sheet['!ref'] ? XLSX.utils.decode_range(sheet['!ref']).s.r : 0 };
+    });
   }
 
   function detect(workbook, XLSX) {
@@ -65,28 +68,32 @@
 
   function parseMonthly(workbook, XLSX) {
     const records = [], warnings = [];
-    for (const { name: sheet, rows } of workbookRows(workbook, XLSX)) {
+    for (const { name: sheet, rows, merges, rowOffset } of workbookRows(workbook, XLSX)) {
       const h = findHeader(rows, ['일자', '성명', '출결구분']);
       if (h < 0) continue;
       const head = rows[h].map(clean);
       const idx = key => head.findIndex(v => v.includes(key));
       const cols = { date: idx('일자'), no: idx('번호'), name: idx('성명'), type: idx('출결구분'), period: idx('결시교시'), reason: idx('사유') };
-      let currentNo = '', currentName = '', currentType = '', currentReason = '';
+      // Only a real merged cell inherits its top-left value. An ordinary
+      // empty category is not another occurrence of the preceding category.
+      const cell = (row, col) => {
+        const merged = merges.find(m => m.s.r <= row + rowOffset && m.e.r >= row + rowOffset && m.s.c <= col && m.e.c >= col);
+        return merged ? rows[merged.s.r - rowOffset]?.[merged.s.c] : rows[row]?.[col];
+      };
+      let currentNo = '', currentName = '';
       for (let i = h + 1; i < rows.length; i++) {
         const r = rows[i];
         const d = date(r[cols.date]);
         if (!d) continue;
-        const nextNo = clean(r[cols.no]), nextName = clean(r[cols.name]), nextType = clean(r[cols.type]);
-        if ((nextNo && nextNo !== currentNo) || (nextName && nextName !== currentName) || (nextType && nextType !== currentType)) currentReason = '';
+        const nextNo = clean(cell(i, cols.no)), nextName = clean(cell(i, cols.name)), currentType = clean(cell(i, cols.type));
         if (nextNo) currentNo = nextNo;
         if (nextName) currentName = nextName;
-        if (nextType) currentType = nextType;
-        const rowReason = clean(r[cols.reason]);
-        if (rowReason) currentReason = rowReason;
+        const rowReason = clean(r[cols.reason]), currentReason = clean(cell(i, cols.reason));
         const cat = category(currentType);
-        const rec = { date: d, no: currentNo, name: currentName, category: cat, type: currentType, period: clean(r[cols.period]), reason: rowReason, evidenceReason: currentReason, sheet, row: i + 1 };
+        const rec = { date: d, no: currentNo, name: currentName, category: cat, type: currentType, period: clean(cell(i, cols.period)), reason: rowReason, evidenceReason: currentReason, sheet, row: i + 1 + rowOffset };
         if (!currentNo || !currentName) warnings.push({ severity: 'error', code: '기준파일형식', message: `${d} 행에 학생 번호 또는 이름이 없습니다.`, detail: `${sheet} ${i + 1}행` });
-        else if (!cat) warnings.push({ severity: 'error', code: '기준파일형식', message: `${currentName} ${d}의 출결구분을 해석할 수 없습니다.`, detail: currentType || '출결구분 빈칸' });
+        else if (!currentType) warnings.push({ severity: 'warning', code: '출결구분미기재', message: `${currentNo}번 ${currentName} ${d} 행의 출결 구분이 비어 있습니다.`, detail: '원본의 병합되지 않은 빈칸입니다. 앞 행의 구분을 복사하지 않고 횟수·신고서 누락 대조에서 제외했습니다. 원본에서 해당 행의 구분을 확인해 주세요.' });
+        else if (!cat) warnings.push({ severity: 'error', code: '기준파일형식', message: `${currentName} ${d}의 출결구분을 해석할 수 없습니다.`, detail: currentType });
         else records.push(rec);
       }
     }
