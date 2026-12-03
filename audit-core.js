@@ -32,6 +32,8 @@
     if (/대회|훈련|선수단|경기|행사|참가/.test(reason)) return { slots: ['official'], code: '공문누락', label: '출석인정 공문' };
     return { slots: ['parent'], code: '신고서누락', label: '학부모 나이스 신고서' };
   };
+  const EVIDENCE_TYPES = { parent: ['absence', 'movement'], recognized: ['movement'], experience: ['experience'], official: ['official'] };
+  const acceptsEvidence = (needed, evidence) => evidence.slot === 'manual' || needed.slots.some(slot => (EVIDENCE_TYPES[slot] || []).includes(evidence.sourceType));
   const subjectParticle = value => {
     const code = String(value || '').trim().charCodeAt(String(value || '').trim().length - 1) - 0xAC00;
     return code >= 0 && code < 11172 && code % 28 ? '이' : '가';
@@ -302,7 +304,7 @@
       if (input.odtContent) {
         const result = parseOdtContent(input.odtContent, input.classNo);
         detected.push({ name: input.name, slot: input.slot, type: `odt-${result.type}` });
-        if (result.records.length) parsed.evidence.push(...result.records.map(r => ({ ...r, file: input.name, slot: input.slot })));
+        if (result.records.length) parsed.evidence.push(...result.records.map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: result.type })));
         else issues.push({ severity: 'warning', code: '문서확인', message: `${input.name}에서 자동 대조할 출결 표를 찾지 못했습니다.`, detail: 'ODT의 표에 성명·날짜·출결 구분이 있는지 확인해 주세요.' });
         continue;
       }
@@ -334,9 +336,9 @@
       if (type === 'monthly') {
         const result = parseMonthly(wb, XLSX); parsed.monthly.push(...result.records); issues.push(...result.warnings);
       } else if (type === 'summary') parsed.summary.push(...parseSummary(wb, XLSX));
-      else if (type === 'absence') parsed.evidence.push(...parseAbsence(wb, XLSX).map(r => ({ ...r, file: input.name, slot: input.slot })));
-      else if (type === 'movement') parsed.evidence.push(...parseMovement(wb, XLSX).map(r => ({ ...r, file: input.name, slot: input.slot })));
-      else if (type === 'experience') parsed.evidence.push(...parseExperience(wb, XLSX).map(r => ({ ...r, file: input.name, slot: input.slot })));
+      else if (type === 'absence') parsed.evidence.push(...parseAbsence(wb, XLSX).map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: type })));
+      else if (type === 'movement') parsed.evidence.push(...parseMovement(wb, XLSX).map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: type })));
+      else if (type === 'experience') parsed.evidence.push(...parseExperience(wb, XLSX).map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: type })));
       else issues.push({ severity: 'warning', code: '형식미지원', message: `${input.name}에서 비교 가능한 표를 찾지 못했습니다.`, detail: '보관은 가능하지만 자동 대조에서는 제외됩니다.' });
     }
     parsed.monthly = [...new Map(parsed.monthly.map(record => [rowKey(record), record])).values()];
@@ -369,8 +371,13 @@
       for (const r of monthlyMap.values()) {
         const needed = requiredEvidence(r);
         if (!needed) continue;
-        const matched = parsed.evidence.some(e => rowKey(e) === rowKey(r) && (needed.slots.includes(e.slot) || e.slot === 'manual'));
-        if (!matched) issues.push({ severity: 'error', code: needed.code, message: `${r.no}번 ${r.name} ${r.date} ${needed.label}${subjectParticle(needed.label)} 없습니다.`, detail: `사유: ${r.evidenceReason || r.reason || LABELS[r.category]}` });
+        const matched = parsed.evidence.some(e => rowKey(e) === rowKey(r) && acceptsEvidence(needed, e));
+        if (!matched) {
+          const comparable = parsed.evidence.some(e => e.sourceType && acceptsEvidence(needed, e));
+          issues.push(comparable
+            ? { severity: 'error', code: needed.code, message: `${r.no}번 ${r.name} ${r.date} ${needed.label}의 일치 기록을 찾지 못했습니다.`, detail: `읽은 대조 자료와 날짜·출결 구분을 확인해 주세요. 사유: ${r.evidenceReason || r.reason || LABELS[r.category]}` }
+            : { severity: 'warning', code: needed.code, message: `${r.no}번 ${r.name} ${r.date} ${needed.label} 대조를 완료하지 못했습니다.`, detail: '해당 종류의 자료에서 읽어 낸 대조 기록이 없습니다. 자료의 업로드·읽기 여부를 확인해 주세요. 실제 서류 누락으로 확정한 결과가 아닙니다.' });
+        }
       }
       for (const [key, r] of evidenceMap) if (requiresParentNice(r) && !monthlyMap.has(key) && baselineMonths.has(r.date.slice(0, 7))) {
         const same = parsed.monthly.find(m => (m.no === r.no || m.name === r.name) && m.date === r.date);

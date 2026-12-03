@@ -13,3 +13,4 @@ jobs:
       - run: node tests/pdf-columns.cjs
       - run: node tests/school-days.cjs
       - run: node tests/monthly-merges.cjs
+      - run: node tests/evidence-coverage.cjs
