@@ -124,8 +124,16 @@
     const header = lines.slice(0, firstData).join('\n');
     // Twelve category cells plus four totals also make sixteen numbers. Use the
     // table headings, not that ambiguous number count, to identify the columns.
-    const hasTotals = (header.match(/총\s*계/g) || []).length >= 4;
-    const reasons = /(?:^|\s)인정(?:\s|$)/.test(header) || !hasTotals ? REASONS : REASONS.slice(0, 3);
+    const firstCells = lines[firstData].trim().split(/\s+/).slice(3);
+    const numericCount = firstCells.findIndex(value => !/^\d+$/.test(value));
+    const count = numericCount < 0 ? firstCells.length : numericCount;
+    // Vertical headings may be extracted as "총 총 총 총" / "계 계 계 계".
+    // Twenty cells unambiguously mean sixteen categories plus four totals;
+    // sixteen cells still require headings to distinguish the two formats.
+    const totalsHeading = (header.match(/총\s*계/g) || []).length >= 4 || /총(?:\s+총){3}/.test(header);
+    if (![12, 16, 20].includes(count)) return records;
+    const hasTotals = count === 20 || (count === 16 && totalsHeading);
+    const reasons = count === 12 || (count === 16 && hasTotals) ? REASONS.slice(0, 3) : REASONS;
     const categoryCount = EVENT_TYPES.length * reasons.length;
     const expectedCount = categoryCount + (hasTotals ? EVENT_TYPES.length : 0);
     for (const line of lines) {
