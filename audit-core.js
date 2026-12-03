@@ -118,17 +118,31 @@
   }
 
   function parseSummaryPdfText(text) {
-    const records = [];
-    for (const line of String(text || '').split(/\r?\n/)) {
+    const records = [], lines = String(text || '').split(/\r?\n/);
+    const firstData = lines.findIndex(line => /^\d+\s+\S+\s+\d+(?:\s+\d+){12,}/.test(line.trim()));
+    if (firstData < 0) return records;
+    const header = lines.slice(0, firstData).join('\n');
+    // Twelve category cells plus four totals also make sixteen numbers. Use the
+    // table headings, not that ambiguous number count, to identify the columns.
+    const hasTotals = (header.match(/총\s*계/g) || []).length >= 4;
+    const reasons = /(?:^|\s)인정(?:\s|$)/.test(header) || !hasTotals ? REASONS : REASONS.slice(0, 3);
+    const categoryCount = EVENT_TYPES.length * reasons.length;
+    const expectedCount = categoryCount + (hasTotals ? EVENT_TYPES.length : 0);
+    for (const line of lines) {
       const tokens = line.trim().split(/\s+/);
-      if (!/^\d+$/.test(tokens[0]) || tokens.length < 19 || !tokens[1]) continue;
-      const values = tokens.slice(3).filter(v => /^\d+$/.test(v)).map(Number);
-      if (values.length < 16) continue;
+      if (!/^\d+$/.test(tokens[0]) || tokens.length < 15 || !tokens[1] || !/^\d+$/.test(tokens[2])) continue;
+      const cells = tokens.slice(3, 3 + expectedCount);
+      // Fail closed rather than shifting cells or silently omitting a student.
+      if (cells.length !== expectedCount || cells.some(v => !/^\d+$/.test(v)) || /^\d+$/.test(tokens[3 + expectedCount] || '')) return [];
+      const values = cells.map(Number);
+      // NAIS totals exclude attendance-recognized events, even when their
+      // separate columns are displayed alongside illness/unexcused/other.
+      if (hasTotals && EVENT_TYPES.some((_, i) => reasons.reduce((sum, reason, j) => sum + (reason === '인정' ? 0 : values[i * reasons.length + j]), 0) !== values[categoryCount + i])) return [];
       const counts = Object.fromEntries(Object.keys(LABELS).map(k => [k, 0]));
-      EVENT_TYPES.forEach((event, eventIndex) => REASONS.forEach((reason, reasonIndex) => {
-        counts[`${event}|${reason}`] = values[eventIndex * REASONS.length + reasonIndex] || 0;
+      EVENT_TYPES.forEach((event, eventIndex) => reasons.forEach((reason, reasonIndex) => {
+        counts[`${event}|${reason}`] = values[eventIndex * reasons.length + reasonIndex];
       }));
-      records.push({ no: tokens[0], name: tokens[1], counts });
+      records.push({ no: tokens[0], name: tokens[1], counts, comparedCategories: EVENT_TYPES.flatMap(event => reasons.map(reason => `${event}|${reason}`)) });
     }
     return records;
   }
@@ -280,7 +294,7 @@
       if (input.pdfText) {
         const records = parseSummaryPdfText(input.pdfText);
         detected.push({ name: input.name, slot: input.slot, type: records.length ? 'summary-pdf' : 'pdf-unreadable' });
-        if (input.slot !== 'manager' || !records.length) issues.push({ severity: 'error', code: '기준파일형식', message: `${input.name}에서 출결업무 담당자 기준 집계를 읽지 못했습니다.`, detail: '학급별출결현황 표가 포함된 PDF인지 확인해 주세요.' });
+        if (input.slot !== 'manager' || !records.length) issues.push({ severity: 'error', code: '기준파일형식', message: `${input.name}에서 출결업무 담당자 기준 집계를 읽지 못했습니다.`, detail: '학급별출결현황 표의 열 구조와 총계를 확인해 주세요. 읽지 못한 값을 0으로 간주하거나 학생별 집계 오류로 판단하지 않습니다.' });
         else parsed.summary.push(...records);
         continue;
       }
@@ -325,11 +339,12 @@
       for (const [key, classReport] of monthlyCounts) {
         const managerBase = summaryByStudent.get(key);
         if (!managerBase) { issues.push({ severity: 'error', code: '담당자명단누락', message: `${classReport.no}번 ${classReport.name}이 출결업무 담당자 기준 파일에 없습니다.`, detail: '' }); continue; }
-        for (const cat of Object.keys(LABELS)) if (classReport.counts[cat] !== managerBase.counts[cat]) {
+        for (const cat of managerBase.comparedCategories || Object.keys(LABELS)) if (classReport.counts[cat] !== managerBase.counts[cat]) {
           issues.push({ severity: 'error', code: '집계불일치', message: `${classReport.no}번 ${classReport.name}의 ${LABELS[cat]} 횟수가 다릅니다.`, detail: `담당자 기준 ${managerBase.counts[cat]}회 · 반별 월결 현황 ${classReport.counts[cat]}회` });
         }
       }
       for (const [key, managerBase] of summaryByStudent) if (!monthlyCounts.has(key) && Object.values(managerBase.counts).some(Boolean)) issues.push({ severity: 'error', code: '기준명단누락', message: `${managerBase.no}번 ${managerBase.name}의 출결이 담당자 기준 파일에만 있습니다.`, detail: '' });
+      if (parsed.summary.some(r => r.comparedCategories && !r.comparedCategories.includes('결석|인정')) && parsed.monthly.some(r => r.category.endsWith('|인정'))) issues.push({ severity: 'warning', code: '집계대조범위', message: '기준 PDF에 인정 출결 집계 열이 없습니다.', detail: '질병·미인정·기타 집계를 대조했습니다. 인정 출결은 0회로 간주하지 않으며, 신고서·증빙과의 날짜별 대조는 계속합니다.' });
     }
 
     const monthlyMap = new Map(parsed.monthly.map(r => [rowKey(r), r]));

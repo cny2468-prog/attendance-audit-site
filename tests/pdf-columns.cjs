@@ -1,0 +1,42 @@
+const assert = require('node:assert/strict');
+const A = require('../audit-core.js');
+const XLSX = require('../xlsx.full.min.js');
+const shortHeader = '학급별출결현황\n결석 지각 조퇴 결과\n번호 성명 수업일수\n질병 미인정 기타 질병 미인정 기타 질병 미인정 기타 질병 미인정 기타\n결석 총계 지각 총계 조퇴 총계 결과 총계';
+const shortRow = '1 테스트학생 20 1 1 0 0 3 0 0 0 0 0 0 0 2 3 0 0';
+const shortPdf = `${shortHeader}\n${shortRow}`;
+const [s] = A.parseSummaryPdfText(shortPdf);
+assert.equal(s.counts['지각|미인정'], 3);
+assert.equal(s.counts['지각|질병'], 0);
+assert.equal(s.counts['결과|질병'], 0);
+assert.equal(s.counts['결과|미인정'], 0);
+assert.equal(s.comparedCategories.length, 12);
+assert.ok(!s.comparedCategories.includes('결석|인정'));
+const longHeader = '학급별출결현황\n번호 성명 수업일수\n질병 미인정 기타 인정 질병 미인정 기타 인정 질병 미인정 기타 인정 질병 미인정 기타 인정';
+const longValues = '1 1 0 2 0 3 0 1 0 0 0 0 0 0 0 0';
+const longRow = `1 테스트학생 20 ${longValues}`;
+const [l] = A.parseSummaryPdfText(`${longHeader}\n${longRow}`);
+assert.equal(l.counts['결석|인정'], 2);
+assert.equal(l.counts['지각|인정'], 1);
+assert.equal(l.comparedCategories.length, 16);
+const [totals] = A.parseSummaryPdfText(`${longHeader}\n결석총계 지각총계 조퇴총계 결과총계\n${longRow} 2 3 0 0`);
+assert.deepEqual(totals.counts, l.counts);
+assert.deepEqual(A.parseSummaryPdfText(`${shortHeader}\n${shortRow.replace('2 3 0 0', '9 3 0 0')}`), [], '총계 불일치 시 오독하지 않음');
+assert.deepEqual(A.parseSummaryPdfText(`${shortHeader}\n${shortRow.split(' ').slice(0,-1).join(' ')}`), [], '잘린 행을 부분 집계하지 않음');
+assert.deepEqual(A.parseSummaryPdfText(`${shortHeader}\n${shortRow}\n2 테스트학생2 20 1 0 0 0 0 0 0 0 0 0 0 0`), [], '뒤쪽 학생의 잘린 행도 검출');
+assert.equal(A.parseSummaryPdfText(`${shortPdf}\n${shortHeader}\n${shortRow.replace('1 테스트', '2 테스트')}\n1 학교 1`).length, 2, '여러 페이지의 반복 머리글과 꼬리말 구분');
+function monthly(rows) { const w = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(w, XLSX.utils.aoa_to_sheet([
+  ['일자','번호','성명','출결구분'], ...rows.map(([d,c])=>[d,1,'테스트학생',c])
+]), '현황'); return {slot:'monthly',name:'월별.xlsx',data:XLSX.write(w,{type:'array',bookType:'xlsx'})}; }
+const rows = [['2026.11.17','질병결석'],['2026.11.25','미인정결석'],['2026.11.20','미인정지각'],['2026.11.23','미인정지각'],['2026.11.24','미인정지각']];
+const base = {slot:'manager',name:'기준.pdf',pdfText:shortPdf};
+let r = A.audit([base, monthly(rows)], XLSX);
+assert.equal(r.issues.filter(i=>i.code==='집계불일치').length, 0, '실제 사례의 4건 오탐 재발 방지');
+r = A.audit([base, monthly(rows.slice(0,-1))], XLSX);
+assert.equal(r.issues.filter(i=>i.code==='집계불일치').length, 1, '실제 지각 누락은 검출');
+r = A.audit([base, monthly([...rows,['2026.11.26','출석인정결석']])], XLSX);
+assert.equal(r.issues.filter(i=>i.code==='집계불일치').length, 0, 'PDF에 없는 인정 항목을 0으로 오인하지 않음');
+assert.ok(r.issues.some(i=>i.code==='집계대조범위'), '제외된 비교 범위 안내');
+r = A.audit([{...base,pdfText:`${shortHeader}\n${shortRow.replace('2 3 0 0', '9 3 0 0')}`},monthly(rows)], XLSX);
+assert.ok(r.issues.some(i=>i.code==='기준파일형식'));
+assert.ok(!r.issues.some(i=>i.code==='집계불일치'));
+console.log('PDF column tests passed: 3/4 reasons, totals, repeated headers, truncated rows, comparison coverage and real mismatch detection.');
