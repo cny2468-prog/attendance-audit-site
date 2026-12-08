@@ -7,11 +7,17 @@
   const REASONS = ['질병', '미인정', '기타', '인정'];
   const LABELS = Object.fromEntries(EVENT_TYPES.flatMap(e => REASONS.map(r => [`${e}|${r}`, `${r}${e}`])));
 
-  const clean = value => value == null ? '' : String(value).replace(/\s+/g, '').trim();
+  const clean = value => value == null ? '' : String(value).normalize('NFKC').replace(/\s+/g, '').trim();
+  const studentNo = value => clean(value).replace(/^(\d+)[번반]$/, '$1').replace(/^0+(?=\d+$)/, '');
   const number = value => Number(clean(value).replace(/[^0-9.-]/g, '')) || 0;
+  const FULL_DATE = /(20\d{2})[.\-/년\s]+(\d{1,2})[.\-/월\s]+(\d{1,2})(?!\d)/;
   const date = value => {
-    const m = String(value == null ? '' : value).match(/(20\d{2})[.\-/년\s]+(\d{1,2})[.\-/월\s]+(\d{1,2})/);
-    return m ? `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}` : '';
+    if (value instanceof Date) return Number.isNaN(+value) ? '' : value.toISOString().slice(0, 10);
+    const m = String(value ?? '').normalize('NFKC').match(FULL_DATE);
+    if (!m) return '';
+    const iso = `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    const parsed = new Date(`${iso}T00:00:00Z`);
+    return !Number.isNaN(+parsed) && parsed.toISOString().slice(0, 10) === iso ? iso : '';
   };
   const category = value => {
     const v = clean(value).replace('출석인정', '인정').replace('인정결석', '인정결석');
@@ -20,7 +26,8 @@
     if (!reason && v.includes('인정')) reason = '인정';
     return event && reason ? `${event}|${reason}` : '';
   };
-  const rowKey = row => `${row.no || row.name}|${row.date}|${row.category}`;
+  const studentKey = row => `${row.no}|${row.name}`;
+  const rowKey = row => `${studentKey(row)}|${row.date}|${row.category}`;
   const PARENT_NICE_REQUIRED = new Set(['결석|질병', '결석|인정', '조퇴|인정', '지각|인정']);
   const requiresParentNice = row => PARENT_NICE_REQUIRED.has(row.category);
   const requiredEvidence = row => {
@@ -39,28 +46,27 @@
     return code >= 0 && code < 11172 && code % 28 ? '이' : '가';
   };
 
-  function rowsOf(workbook) {
-    return workbook.SheetNames.flatMap(name => {
-      const sheet = workbook.Sheets[name];
-      return [{ name, rows: root.XLSX ? root.XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null, raw: false }) : [] }];
-    });
-  }
-
   function workbookRows(workbook, XLSX) {
     return workbook.SheetNames.map(name => {
       const sheet = workbook.Sheets[name];
-      return { name, rows: XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null, raw: false }), merges: sheet['!merges'] || [], rowOffset: sheet['!ref'] ? XLSX.utils.decode_range(sheet['!ref']).s.r : 0 };
+      const start = sheet['!ref'] ? XLSX.utils.decode_range(sheet['!ref']).s : { r: 0, c: 0 };
+      const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null, raw: false });
+      rows.forEach((row, r) => row.forEach((_, c) => {
+        const value = sheet[XLSX.utils.encode_cell({ r: r + start.r, c: c + start.c })]?.v;
+        if (value instanceof Date) row[c] = value.toISOString().slice(0, 10);
+      }));
+      return { name, rows, merges: sheet['!merges'] || [], rowOffset: start.r, colOffset: start.c };
     });
   }
 
   function detect(workbook, XLSX) {
     const sheets = workbookRows(workbook, XLSX);
-    const all = sheets.flatMap(s => s.rows).flat().map(clean);
-    if (all.includes('일자') && all.includes('출결구분')) return 'monthly';
-    if (all.some(v => v.includes('학급별출결현황')) || (all.includes('수업일수') && all.includes('결석총계'))) return 'summary';
-    if (all.includes('결석기간') && all.includes('결석신고구분')) return 'absence';
-    if (all.includes('신고종류') && all.some(v => v.includes('신고기간'))) return 'movement';
-    if (all.includes('신청서체험기간') && all.includes('성명')) return 'experience';
+    const hasHeader = words => sheets.some(({ rows }) => findHeader(rows, words) >= 0);
+    if (hasHeader(['일자', '성명', '출결구분'])) return 'monthly';
+    if (hasHeader(['번호', '성명', ...EVENT_TYPES])) return 'summary';
+    if (hasHeader(['성명', '결석기간', '결석신고구분'])) return 'absence';
+    if (hasHeader(['성명', '신고종류', '신고구분'])) return 'movement';
+    if (hasHeader(['성명', '신청서체험기간'])) return 'experience';
     return 'generic';
   }
 
@@ -70,7 +76,7 @@
 
   function parseMonthly(workbook, XLSX) {
     const records = [], warnings = [];
-    for (const { name: sheet, rows, merges, rowOffset } of workbookRows(workbook, XLSX)) {
+    for (const { name: sheet, rows, merges, rowOffset, colOffset } of workbookRows(workbook, XLSX)) {
       const h = findHeader(rows, ['일자', '성명', '출결구분']);
       if (h < 0) continue;
       const head = rows[h].map(clean);
@@ -79,15 +85,16 @@
       // Only a real merged cell inherits its top-left value. An ordinary
       // empty category is not another occurrence of the preceding category.
       const cell = (row, col) => {
-        const merged = merges.find(m => m.s.r <= row + rowOffset && m.e.r >= row + rowOffset && m.s.c <= col && m.e.c >= col);
-        return merged ? rows[merged.s.r - rowOffset]?.[merged.s.c] : rows[row]?.[col];
+        if (col < 0) return undefined;
+        const merged = merges.find(m => m.s.r <= row + rowOffset && m.e.r >= row + rowOffset && m.s.c <= col + colOffset && m.e.c >= col + colOffset);
+        return merged ? rows[merged.s.r - rowOffset]?.[merged.s.c - colOffset] : rows[row]?.[col];
       };
       let currentNo = '', currentName = '';
       for (let i = h + 1; i < rows.length; i++) {
         const r = rows[i];
         const d = date(r[cols.date]);
         if (!d) continue;
-        const nextNo = clean(cell(i, cols.no)), nextName = clean(cell(i, cols.name)), currentType = clean(cell(i, cols.type));
+        const nextNo = studentNo(cell(i, cols.no)), nextName = clean(cell(i, cols.name)), currentType = clean(cell(i, cols.type));
         if (nextNo) currentNo = nextNo;
         if (nextName) currentName = nextName;
         const rowReason = clean(r[cols.reason]), currentReason = clean(cell(i, cols.reason));
@@ -115,12 +122,15 @@
         else if (top[c] && !EVENT_TYPES.includes(top[c])) event = '';
         if (event && REASONS.includes(sub[c])) mapping[c] = `${event}|${sub[c]}`;
       }
+      const noCol = top.indexOf('번호'), nameCol = top.indexOf('성명');
+      const comparedCategories = [...new Set(Object.values(mapping))];
+      if (noCol < 0 || nameCol < 0 || !comparedCategories.length) continue;
       for (let i = h + 2; i < rows.length; i++) {
-        const r = rows[i], no = clean(r[0]), name = clean(r[1]);
+        const r = rows[i], no = studentNo(r[noCol]), name = clean(r[nameCol]);
         if (!/^\d+$/.test(no) || !name) continue;
         const counts = Object.fromEntries(Object.keys(LABELS).map(k => [k, 0]));
         for (const [c, cat] of Object.entries(mapping)) counts[cat] = number(r[Number(c)]);
-        records.push({ no, name, counts });
+        records.push({ no, name, counts, comparedCategories });
       }
     }
     return records;
@@ -159,15 +169,15 @@
       EVENT_TYPES.forEach((event, eventIndex) => reasons.forEach((reason, reasonIndex) => {
         counts[`${event}|${reason}`] = values[eventIndex * reasons.length + reasonIndex];
       }));
-      records.push({ no: tokens[0], name: tokens[1], counts, comparedCategories: EVENT_TYPES.flatMap(event => reasons.map(reason => `${event}|${reason}`)) });
+      records.push({ no: studentNo(tokens[0]), name: clean(tokens[1]), counts, comparedCategories: EVENT_TYPES.flatMap(event => reasons.map(reason => `${event}|${reason}`)) });
     }
     return records;
   }
 
   function expandRange(text) {
-    const matches = String(text || '').match(/20\d{2}[.\-/]\d{1,2}[.\-/]\d{1,2}/g) || [];
+    const matches = String(text ?? '').normalize('NFKC').match(new RegExp(FULL_DATE.source, 'g')) || [];
     const start = date(matches[0]), end = date(matches[1] || matches[0]);
-    if (!start) return [];
+    if (!start || !end) return [];
     const [sy, sm, sd] = start.split('-').map(Number), [ey, em, ed] = end.split('-').map(Number);
     const out = [], d = new Date(Date.UTC(sy, sm - 1, sd)), limit = new Date(Date.UTC(ey, em - 1, ed));
     while (d <= limit && out.length < 370) { out.push(d.toISOString().slice(0, 10)); d.setUTCDate(d.getUTCDate() + 1); }
@@ -177,47 +187,66 @@
   const SCHOOL_CLOSURES = new Set(['2026-11-19']);
   const schoolDates = dates => dates.filter(value => { const day = new Date(`${value}T00:00:00Z`).getUTCDay(); return day !== 0 && day !== 6 && !SCHOOL_CLOSURES.has(value); });
 
-  function parseAbsence(workbook, XLSX) {
+  function evidenceStudent(row, ix, targetClass) {
+    const name = clean(row[ix('성명')]), no = studentNo(row[ix('번호')]);
+    const classNo = studentNo(row[ix('반')]), grade = clean(row[ix('학년')]).replace(/학년$/, '');
+    if (!name || (targetClass && classNo && Number(classNo) !== Number(targetClass)) || (targetClass && grade && Number(grade) !== 2)) return null;
+    return { name, no };
+  }
+
+  function parseAbsence(workbook, XLSX, targetClass) {
+    return parseAbsenceRows(workbookRows(workbook, XLSX), targetClass);
+  }
+  function parseAbsenceRows(sheets, targetClass) {
     const records = [];
-    for (const { rows } of workbookRows(workbook, XLSX)) {
+    for (const { rows } of sheets) {
       const h = findHeader(rows, ['성명', '결석기간', '결석신고구분']);
       if (h < 0) continue;
       const head = rows[h].map(clean), ix = key => head.findIndex(v => v.includes(key));
       for (let i = h + 1; i < rows.length; i++) {
-        const r = rows[i], name = clean(r[ix('성명')]), no = clean(r[ix('번호')]), cat = category(r[ix('결석신고구분')]);
-        if (!name || !cat) continue;
-        for (const d of schoolDates(expandRange(r[ix('결석기간')]))) records.push({ no, name, date: d, category: cat, sourceRow: i + 1 });
+        const r = rows[i], student = evidenceStudent(r, ix, targetClass), cat = category(r[ix('결석신고구분')]);
+        if (!student || !cat) continue;
+        for (const d of schoolDates(expandRange(r[ix('결석기간')]))) records.push({ ...student, date: d, category: cat, sourceRow: i + 1 });
       }
     }
     return records;
   }
 
-  function parseMovement(workbook, XLSX) {
+  function parseMovement(workbook, XLSX, targetClass) {
+    return parseMovementRows(workbookRows(workbook, XLSX), targetClass);
+  }
+  function parseMovementRows(sheets, targetClass) {
     const records = [];
-    for (const { rows } of workbookRows(workbook, XLSX)) {
+    for (const { rows } of sheets) {
       const h = findHeader(rows, ['신고종류', '성명', '신고구분']);
       if (h < 0) continue;
       const head = rows[h].map(clean), ix = key => head.findIndex(v => v.includes(key));
-      const dateCol = ix('접수기간') >= 0 ? ix('접수기간') : ix('신청일자');
+      const acceptedCol = ix('접수기간'), reportedCol = ix('신고기간');
       for (let i = h + 1; i < rows.length; i++) {
-        const r = rows[i], name = clean(r[ix('성명')]), no = clean(r[ix('번호')]);
-        const d = date(r[dateCol]), cat = category(`${r[ix('신고구분')] || ''}${r[ix('신고종류')] || ''}`);
-        if (name && d && cat) records.push({ no, name, date: d, category: cat, sourceRow: i + 1 });
+        const r = rows[i], student = evidenceStudent(r, ix, targetClass);
+        const period = clean(r[acceptedCol]) ? r[acceptedCol] : r[reportedCol];
+        const cat = category(`${r[ix('신고구분')] || ''}${r[ix('신고종류')] || ''}`);
+        if (!student || !cat) continue;
+        for (const d of schoolDates(expandRange(period))) records.push({ ...student, date: d, category: cat, sourceRow: i + 1 });
       }
     }
     return records;
   }
 
-  function parseExperience(workbook, XLSX) {
+  function parseExperience(workbook, XLSX, targetClass) {
+    return parseExperienceRows(workbookRows(workbook, XLSX), targetClass);
+  }
+  function parseExperienceRows(sheets, targetClass) {
     const records = [];
-    for (const { rows } of workbookRows(workbook, XLSX)) {
+    for (const { rows } of sheets) {
       const h = findHeader(rows, ['성명', '신청서체험기간']);
       if (h < 0) continue;
       const head = rows[h].map(clean), ix = key => head.findIndex(v => v.includes(key));
       for (let i = h + 1; i < rows.length; i++) {
-        const r = rows[i], name = clean(r[ix('성명')]), no = clean(r[ix('번호')]);
-        if (!name) continue;
-        for (const d of schoolDates(expandRange(r[ix('신청서체험기간')]))) records.push({ no, name, date: d, category: '결석|인정', sourceRow: i + 1 });
+        const r = rows[i], student = evidenceStudent(r, ix, targetClass);
+        if (!student) continue;
+        const report = r[ix('보고서체험기간')], application = r[ix('신청서체험기간')];
+        for (const d of schoolDates(expandRange(clean(report) ? report : application))) records.push({ ...student, date: d, category: '결석|인정', sourceRow: i + 1 });
       }
     }
     return records;
@@ -239,7 +268,9 @@
     return rows;
   }
   function parseOfficialOdt(xml, targetClass) {
-    const text = odtPlainText(xml);
+    return parseOfficialText(odtPlainText(xml), targetClass);
+  }
+  function parseOfficialText(text, targetClass) {
     if (!/출석\s*인정\s*결석|출석인정결석/.test(text)) return [];
     const yearMatch = text.match(/(20\d{2})\s*[.년]/), year = yearMatch ? Number(yearMatch[1]) : new Date().getFullYear();
     const periodMatch = text.match(/출석\s*인정\s*결석\s*일수\s*:\s*([^\n]+)/) || text.match(/출석인정결석\s*일수\s*:\s*([^\n]+)/);
@@ -266,32 +297,12 @@
   }
   function parseOdtContent(xml, targetClass) {
     const rows = odtRows(xml);
-    const absenceHeader = findHeader(rows, ['성명', '결석기간', '결석신고구분']);
-    if (absenceHeader >= 0) {
-      const head = rows[absenceHeader].map(clean), ix = key => head.findIndex(v => v.includes(key)), records = [];
-      for (const r of rows.slice(absenceHeader + 1)) {
-        const name = clean(r[ix('성명')]), no = clean(r[ix('번호')]), cat = category(r[ix('결석신고구분')]);
-        if (name && cat) for (const d of schoolDates(expandRange(r[ix('결석기간')]))) records.push({ no, name, date: d, category: cat });
-      }
-      return { type: 'absence', records };
-    }
-    const movementHeader = findHeader(rows, ['신고종류', '성명', '신고구분']);
-    if (movementHeader >= 0) {
-      const head = rows[movementHeader].map(clean), ix = key => head.findIndex(v => v.includes(key)), dateCol = ix('접수기간') >= 0 ? ix('접수기간') : ix('신청일자'), records = [];
-      for (const r of rows.slice(movementHeader + 1)) {
-        const name = clean(r[ix('성명')]), no = clean(r[ix('번호')]), d = date(r[dateCol]), cat = category(`${r[ix('신고구분')] || ''}${r[ix('신고종류')] || ''}`);
-        if (name && d && cat) records.push({ no, name, date: d, category: cat });
-      }
-      return { type: 'movement', records };
-    }
-    const experienceHeader = findHeader(rows, ['성명', '신청서체험기간']);
-    if (experienceHeader >= 0) {
-      const head = rows[experienceHeader].map(clean), ix = key => head.findIndex(v => v.includes(key)), records = [];
-      for (const r of rows.slice(experienceHeader + 1)) {
-        const name = clean(r[ix('성명')]), no = clean(r[ix('번호')]);
-        if (name) for (const d of schoolDates(expandRange(r[ix('신청서체험기간')]))) records.push({ no, name, date: d, category: '결석|인정' });
-      }
-      return { type: 'experience', records };
+    for (const [type, header, parse] of [
+      ['absence', ['성명', '결석기간', '결석신고구분'], parseAbsenceRows],
+      ['movement', ['신고종류', '성명', '신고구분'], parseMovementRows],
+      ['experience', ['성명', '신청서체험기간'], parseExperienceRows]
+    ]) {
+      if (findHeader(rows, header) >= 0) return { type, records: parse([{ rows }], targetClass) };
     }
     const officialRecords = parseOfficialOdt(xml, targetClass);
     if (officialRecords.length) return { type: 'official', records: officialRecords };
@@ -300,15 +311,36 @@
 
   function audit(inputs, XLSX) {
     const issues = [], parsed = { monthly: [], summary: [], evidence: [] }, detected = [];
+    const evidenceChecks = { absence: parseAbsence, movement: parseMovement, experience: parseExperience };
+    const unreadableSlots = new Set();
     for (const input of inputs) {
-      if (input.odtContent) {
+      if (input.readError) {
+        unreadableSlots.add(input.slot);
+        detected.push({ name: input.name, slot: input.slot, type: 'unreadable' });
+        issues.push({ severity: input.slot === 'manager' || input.slot === 'monthly' ? 'error' : 'warning', code: '파일읽기', message: `${input.name} 파일을 읽지 못했습니다.`, detail: input.readError });
+        continue;
+      }
+      if ('odtContent' in input) {
         const result = parseOdtContent(input.odtContent, input.classNo);
         detected.push({ name: input.name, slot: input.slot, type: `odt-${result.type}` });
         if (result.records.length) parsed.evidence.push(...result.records.map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: result.type })));
-        else issues.push({ severity: 'warning', code: '문서확인', message: `${input.name}에서 자동 대조할 출결 표를 찾지 못했습니다.`, detail: 'ODT의 표에 성명·날짜·출결 구분이 있는지 확인해 주세요.' });
+        else {
+          unreadableSlots.add(input.slot);
+          issues.push({ severity: 'warning', code: '문서확인', message: `${input.name}에서 자동 대조할 출결 기록을 찾지 못했습니다.`, detail: 'ODT에 학생 정보, 출결일과 출결 구분이 있는지 확인해 주세요.' });
+        }
         continue;
       }
-      if (input.pdfText) {
+      if ('pdfText' in input) {
+        if (input.slot === 'official') {
+          const records = parseOfficialText(input.pdfText, input.classNo);
+          detected.push({ name: input.name, slot: input.slot, type: records.length ? 'official-pdf' : 'pdf-unreadable' });
+          if (records.length) parsed.evidence.push(...records.map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: 'official' })));
+          else {
+            unreadableSlots.add(input.slot);
+            issues.push({ severity: 'warning', code: '문서확인', message: `${input.name}에서 공문 출결 기록을 읽지 못했습니다.`, detail: '텍스트로 된 출석인정결석 기간과 참가 학생 명단을 확인해 주세요.' });
+          }
+          continue;
+        }
         const records = parseSummaryPdfText(input.pdfText);
         detected.push({ name: input.name, slot: input.slot, type: records.length ? 'summary-pdf' : 'pdf-unreadable' });
         if (input.slot !== 'manager' || !records.length) issues.push({ severity: 'error', code: '기준파일형식', message: `${input.name}에서 출결업무 담당자 기준 집계를 읽지 못했습니다.`, detail: '학급별출결현황 표의 열 구조와 총계를 확인해 주세요. 읽지 못한 값을 0으로 간주하거나 학생별 집계 오류로 판단하지 않습니다.' });
@@ -316,7 +348,7 @@
         continue;
       }
       if (input.manual) {
-        const record = { no: clean(input.no), name: clean(input.name), date: date(input.date), category: clean(input.category), file: clean(input.file) || '수기 기록' };
+        const record = { no: studentNo(input.no), name: clean(input.name), date: date(input.date), category: clean(input.category), file: String(input.file || '').trim() || '수기 기록' };
         detected.push({ name: record.file, slot: input.slot || 'manual', type: 'manual' });
         if (!record.name || !record.date || !LABELS[record.category]) {
           issues.push({ severity: 'error', code: '수기기록형식', message: '수기 기록에 학생 이름·날짜·출결 구분을 모두 입력해 주세요.', detail: record.file });
@@ -324,22 +356,30 @@
         continue;
       }
       if (!/\.(xlsx?|csv)$/i.test(input.name)) {
+        unreadableSlots.add(input.slot);
         detected.push({ name: input.name, slot: input.slot, type: 'document' });
         issues.push({ severity: 'warning', code: '문서확인', message: `${input.name}은 업로드되었지만 자동 표 대조 대상은 아닙니다.`, detail: 'PDF/HWP/HWPX/ODT 공문·체험학습 자료는 사람이 내용을 확인해 주세요.' });
         continue;
       }
       let wb;
       try { wb = XLSX.read(input.data, { type: 'array', cellDates: true }); }
-      catch (e) { issues.push({ severity: 'error', code: '파일읽기', message: `${input.name} 파일을 열 수 없습니다.`, detail: e.message }); continue; }
+      catch (e) {
+        unreadableSlots.add(input.slot);
+        issues.push({ severity: input.slot === 'manager' || input.slot === 'monthly' ? 'error' : 'warning', code: '파일읽기', message: `${input.name} 파일을 열 수 없습니다.`, detail: e.message });
+        continue;
+      }
       const type = detect(wb, XLSX);
       detected.push({ name: input.name, slot: input.slot, type });
       if (type === 'monthly') {
         const result = parseMonthly(wb, XLSX); parsed.monthly.push(...result.records); issues.push(...result.warnings);
       } else if (type === 'summary') parsed.summary.push(...parseSummary(wb, XLSX));
-      else if (type === 'absence') parsed.evidence.push(...parseAbsence(wb, XLSX).map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: type })));
-      else if (type === 'movement') parsed.evidence.push(...parseMovement(wb, XLSX).map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: type })));
-      else if (type === 'experience') parsed.evidence.push(...parseExperience(wb, XLSX).map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: type })));
-      else issues.push({ severity: 'warning', code: '형식미지원', message: `${input.name}에서 비교 가능한 표를 찾지 못했습니다.`, detail: '보관은 가능하지만 자동 대조에서는 제외됩니다.' });
+      else if (evidenceChecks[type]) {
+        const records = evidenceChecks[type](wb, XLSX, input.classNo);
+        parsed.evidence.push(...records.map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: type })));
+      } else {
+        unreadableSlots.add(input.slot);
+        issues.push({ severity: 'warning', code: '형식미지원', message: `${input.name}에서 비교 가능한 표를 찾지 못했습니다.`, detail: '올바른 출결 자료인지 확인해 주세요.' });
+      }
     }
     parsed.monthly = [...new Map(parsed.monthly.map(record => [rowKey(record), record])).values()];
     if (!parsed.summary.length) issues.push({ severity: 'error', code: '기준파일없음', message: '학급별 출결현황 파일이 없습니다.', detail: '번호·성명과 결석·지각·조퇴·결과 집계가 있는 PDF 또는 엑셀 파일을 올려 주세요.' });
@@ -352,49 +392,69 @@
       monthlyCounts.get(key).counts[r.category]++;
     }
     const summaryByStudent = new Map(parsed.summary.map(r => [r.no || r.name, r]));
-    if (parsed.summary.length) {
+    if (parsed.summary.length && parsed.monthly.length && !unreadableSlots.has('monthly')) {
       for (const [key, classReport] of monthlyCounts) {
         const managerBase = summaryByStudent.get(key);
         if (!managerBase) { issues.push({ severity: 'error', code: '담당자명단누락', message: `${classReport.no}번 ${classReport.name}이 출결업무 담당자 기준 파일에 없습니다.`, detail: '' }); continue; }
+        if (managerBase.name !== classReport.name) {
+          issues.push({ severity: 'error', code: '학생정보불일치', message: `${classReport.no}번의 성명이 기준 자료와 다릅니다.`, detail: `기준: ${managerBase.name} · 상세: ${classReport.name}` });
+          continue;
+        }
         for (const cat of managerBase.comparedCategories || Object.keys(LABELS)) if (classReport.counts[cat] !== managerBase.counts[cat]) {
           issues.push({ severity: 'error', code: '집계불일치', message: `${classReport.no}번 ${classReport.name}의 ${LABELS[cat]} 횟수가 다릅니다.`, detail: `담당자 기준 ${managerBase.counts[cat]}회 · 반별 월결 현황 ${classReport.counts[cat]}회` });
         }
       }
       for (const [key, managerBase] of summaryByStudent) if (!monthlyCounts.has(key) && Object.values(managerBase.counts).some(Boolean)) issues.push({ severity: 'error', code: '기준명단누락', message: `${managerBase.no}번 ${managerBase.name}의 출결이 담당자 기준 파일에만 있습니다.`, detail: '' });
-      if (parsed.summary.some(r => r.comparedCategories && !r.comparedCategories.includes('결석|인정')) && parsed.monthly.some(r => r.category.endsWith('|인정'))) issues.push({ severity: 'warning', code: '집계대조범위', message: '기준 PDF에 인정 출결 집계 열이 없습니다.', detail: '질병·미인정·기타 집계를 대조했습니다. 인정 출결은 0회로 간주하지 않으며, 신고서·증빙과의 날짜별 대조는 계속합니다.' });
+      if (parsed.summary.some(r => r.comparedCategories && !r.comparedCategories.includes('결석|인정')) && parsed.monthly.some(r => r.category.endsWith('|인정'))) issues.push({ severity: 'warning', code: '집계대조범위', message: '기준 파일에 인정 출결 집계 열이 없습니다.', detail: '기준 파일에 있는 항목은 집계를 대조했고, 인정 출결은 신고서·증빙과 날짜별로 대조합니다.' });
     }
 
-    const monthlyMap = new Map(parsed.monthly.map(r => [rowKey(r), r]));
     const evidenceMap = new Map(parsed.evidence.map(r => [rowKey(r), r]));
     const baselineMonths = new Set(parsed.monthly.map(r => r.date.slice(0, 7)));
-    if (parsed.evidence.length) {
-      for (const r of monthlyMap.values()) {
-        const needed = requiredEvidence(r);
-        if (!needed) continue;
-        const matched = parsed.evidence.some(e => rowKey(e) === rowKey(r) && acceptsEvidence(needed, e));
-        if (!matched) {
-          const comparable = parsed.evidence.some(e => e.sourceType && acceptsEvidence(needed, e));
-          issues.push(comparable
-            ? { severity: 'error', code: needed.code, message: `${r.no}번 ${r.name} ${r.date} ${needed.label}의 일치 기록을 찾지 못했습니다.`, detail: `읽은 대조 자료와 날짜·출결 구분을 확인해 주세요. 사유: ${r.evidenceReason || r.reason || LABELS[r.category]}` }
-            : { severity: 'warning', code: needed.code, message: `${r.no}번 ${r.name} ${r.date} ${needed.label} 대조를 완료하지 못했습니다.`, detail: '해당 종류의 자료에서 읽어 낸 대조 기록이 없습니다. 자료의 업로드·읽기 여부를 확인해 주세요. 실제 서류 누락으로 확정한 결과가 아닙니다.' });
-        }
-      }
-      for (const [key, r] of evidenceMap) if (requiresParentNice(r) && !monthlyMap.has(key) && baselineMonths.has(r.date.slice(0, 7))) {
-        const same = parsed.monthly.find(m => (m.no === r.no || m.name === r.name) && m.date === r.date);
-        issues.push({ severity: 'error', code: same ? '구분불일치' : '기준기록누락', message: `${r.no}번 ${r.name} ${r.date} ${LABELS[r.category]} 기록이 기준과 맞지 않습니다.`, detail: same ? `월별 현황: ${LABELS[same.category]} · 신고서: ${LABELS[r.category]}` : `${r.file}에는 있으나 월별 현황에는 없습니다.` });
-      }
-    } else if (parsed.monthly.length) issues.push({ severity: 'warning', code: '신고서없음', message: '상세 신고서가 없어 날짜별 대조를 건너뛰었습니다.', detail: '' });
-
-    const menstrual = new Map();
-    for (const r of parsed.monthly.filter(r => /생리|생리통/.test(r.reason))) {
-      const key = r.no || r.name;
-      if (!menstrual.has(key)) menstrual.set(key, { no: r.no, name: r.name, dates: [] });
-      menstrual.get(key).dates.push(r.date);
+    const numbersByName = new Map();
+    for (const { no, name } of [...parsed.summary, ...parsed.monthly, ...parsed.evidence]) {
+      if (!no) continue;
+      if (!numbersByName.has(name)) numbersByName.set(name, new Set());
+      numbersByName.get(name).add(no);
     }
-    for (const m of menstrual.values()) if (m.dates.length >= 2) issues.push({ severity: 'error', code: '생리중복', message: `${m.no}번 ${m.name}의 생리/생리통 사유가 ${m.dates.length}회입니다.`, detail: `2회 이상 오류 · ${m.dates.join(', ')}` });
+    const sameStudent = (a, b) => a.name === b.name && (a.no && b.no ? a.no === b.no : numbersByName.get(a.name)?.size === 1);
+    const sameDay = (a, b) => a.date === b.date && sameStudent(a, b);
+    const isMatch = (a, b) => a.category === b.category && sameDay(a, b);
+    const unverified = new Map();
+    for (const r of parsed.monthly) {
+      const needed = requiredEvidence(r);
+      if (!needed || parsed.evidence.some(e => acceptsEvidence(needed, e) && isMatch(e, r))) continue;
+      const month = r.date.slice(0, 7);
+      const comparable = !needed.slots.some(slot => unreadableSlots.has(slot)) &&
+        parsed.evidence.some(e => e.sourceType && acceptsEvidence(needed, e) && e.date.startsWith(month));
+      if (comparable) {
+        issues.push({ severity: 'error', code: needed.code, message: `${r.no}번 ${r.name} ${r.date} ${needed.label}의 일치 기록을 찾지 못했습니다.`, detail: `읽은 대조 자료와 날짜·출결 구분을 확인해 주세요. 사유: ${r.evidenceReason || r.reason || LABELS[r.category]}` });
+      } else {
+        const key = `${needed.label}|${month}`;
+        if (!unverified.has(key)) unverified.set(key, { ...needed, month, count: 0 });
+        unverified.get(key).count++;
+      }
+    }
+    for (const { code, label, month, count } of unverified.values()) {
+      issues.push({ severity: 'warning', code, message: `${month} ${label} ${count}건 대조 보류`, detail: '해당 월의 대조 자료가 없거나 읽지 못한 파일이 있습니다. 업로드한 자료를 확인해 주세요.' });
+    }
+    if (!unreadableSlots.has('monthly')) for (const r of evidenceMap.values()) {
+      if (!requiresParentNice(r) || !baselineMonths.has(r.date.slice(0, 7)) || parsed.monthly.some(m => isMatch(m, r))) continue;
+      const same = parsed.monthly.find(m => sameDay(m, r));
+      const student = r.no ? `${r.no}번 ${r.name}` : r.name;
+      issues.push({ severity: 'error', code: same ? '구분불일치' : '기준기록누락', message: `${student} ${r.date} ${LABELS[r.category]} 기록이 기준과 맞지 않습니다.`, detail: same ? `월별 현황: ${LABELS[same.category]} · 신고서: ${LABELS[r.category]}` : `${r.file}에는 있으나 월별 현황에는 없습니다.` });
+    }
+
+    const menstrual = new Map(), menstrualStudents = new Set();
+    for (const r of parsed.monthly.filter(r => /생리|생리통/.test(r.reason))) {
+      const student = studentKey(r), month = r.date.slice(0, 7), key = `${student}|${month}`;
+      menstrualStudents.add(student);
+      if (!menstrual.has(key)) menstrual.set(key, { no: r.no, name: r.name, month, dates: new Set() });
+      menstrual.get(key).dates.add(r.date);
+    }
+    for (const m of menstrual.values()) if (m.dates.size >= 2) issues.push({ severity: 'error', code: '생리중복', message: `${m.no}번 ${m.name}의 ${m.month} 생리/생리통 사유가 ${m.dates.size}회입니다.`, detail: `2회 이상 오류 · ${[...m.dates].sort().join(', ')}` });
 
     const errors = issues.filter(i => i.severity === 'error').length, warnings = issues.filter(i => i.severity === 'warning').length;
-    return { issues, detected, stats: { monthly: parsed.monthly.length, summaryStudents: parsed.summary.length, evidence: parsed.evidence.length, menstrualStudents: menstrual.size, errors, warnings } };
+    return { issues, detected, stats: { monthly: parsed.monthly.length, summaryStudents: parsed.summary.length, evidence: parsed.evidence.length, menstrualStudents: menstrualStudents.size, errors, warnings } };
   }
 
   return { audit, detect, parseMonthly, parseSummary, parseSummaryPdfText, parseAbsence, parseMovement, parseExperience, parseOfficialOdt, parseOdtContent, requiresParentNice, LABELS };
