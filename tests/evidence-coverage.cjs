@@ -40,6 +40,7 @@ const movementWithBlankAcceptedDate = input('recognized', '다른이름.xlsx', [
 r = A.audit([monthly, { ...movementWithBlankAcceptedDate, classNo: 2 }], X);
 assert.equal(r.stats.evidence, 1, '학급이 표시된 신고서는 선택한 반만 대조');
 assert.ok(!r.issues.some(i => i.code === '인정처리서류누락'), '교사 접수일이 비어 있으면 신고기간의 실제 출결일 사용');
+assert.ok(r.issues.some(i => i.code === '신고서누락' && i.severity === 'warning'), '지각·조퇴·결과 신고서만으로 결석 신고서 누락을 판정하지 않음');
 
 const wrongMonth = movement('2026.12.02');
 r = A.audit([monthly, absence('parent'), wrongMonth, experience], X);

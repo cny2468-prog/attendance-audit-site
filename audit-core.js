@@ -39,7 +39,7 @@
     if (/대회|훈련|선수단|경기|행사|참가/.test(reason)) return { slots: ['official'], code: '공문누락', label: '출석인정 공문' };
     return { slots: ['parent'], code: '신고서누락', label: '학부모 나이스 신고서' };
   };
-  const EVIDENCE_TYPES = { parent: ['absence', 'movement'], recognized: ['movement'], experience: ['experience'], official: ['official'] };
+  const EVIDENCE_TYPES = { parent: ['absence'], recognized: ['movement'], experience: ['experience'], official: ['official'] };
   const acceptsEvidence = (needed, evidence) => evidence.slot === 'manual' || needed.slots.some(slot => (EVIDENCE_TYPES[slot] || []).includes(evidence.sourceType));
   const subjectParticle = value => {
     const code = String(value || '').trim().charCodeAt(String(value || '').trim().length - 1) - 0xAC00;
