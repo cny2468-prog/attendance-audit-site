@@ -45,6 +45,16 @@ assert.ok(r.issues.some(i => i.code === '신고서누락' && i.severity === 'war
 const wrongMonth = movement('2026.12.02');
 r = A.audit([monthly, absence('parent'), wrongMonth, experience], X);
 assert.ok(r.issues.some(i => i.code === '인정처리서류누락' && i.severity === 'warning'), '다른 달의 자료는 해당 월의 누락을 확정하는 근거가 될 수 없음');
+assert.ok(r.issues.some(i => i.displayCode === '증빙대조보류' && i.detail.includes('2026-12')), '읽힌 자료의 월을 보여 줌');
+
+const otherClass = input('parent', '다른반.xlsx', [
+  ['학년', '반', '번호', '성명', '결석기간', '결석신고구분'],
+  [2, 5, 1, '테스트학생1', '2026.11.05', '인정결석']
+]);
+r = A.audit([monthly, { ...otherClass, classNo: 2 }], X);
+assert.equal(r.detected.find(f => f.name === '다른반.xlsx').status, 'otherClass');
+assert.ok(r.issues.some(i => i.displayCode === '증빙대조보류' && i.detail.includes('다른 학급 기록만 있는 파일') && i.detail.includes('다른반.xlsx')));
+assert.ok(r.issues.some(i => i.displayCode === '증빙대조보류' && i.detail.includes('증빙 파일이 올라와 있지 않습니다')));
 
 const manual = { manual: true, slot: 'manual', name: '테스트학생15', date: '2026-11-02', category: '조퇴|인정', file: '확인한 증빙' };
 r = A.audit([monthly, absence('parent'), manual, experience], X);
@@ -68,6 +78,7 @@ r = A.audit([monthly, unreadable, absence('parent'), movement('2026.11.03'), exp
 assert.equal(r.stats.monthly, 3, '한 파일을 읽지 못해도 대조를 계속함');
 assert.ok(r.issues.some(i => i.code === '파일읽기' && i.severity === 'warning'));
 assert.ok(r.issues.some(i => i.code === '인정처리서류누락' && i.severity === 'warning'), '관련 자료가 깨져 있으면 미일치 판정을 보류');
+assert.ok(r.issues.some(i => i.displayCode === '증빙대조보류' && i.detail.includes('열 수 없는 파일') && i.detail.includes('손상.odt')));
 
 const acrossMonths = input('monthly', '다른월.xlsx', [
   ['일자', '번호', '성명', '출결구분', '사유'],

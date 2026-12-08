@@ -314,15 +314,20 @@
     const evidenceChecks = { absence: parseAbsence, movement: parseMovement, experience: parseExperience };
     const unreadableSlots = new Set();
     for (const input of inputs) {
+      const note = (type, records, status = records.length ? 'read' : 'empty', detail = '') => {
+        const months = [...new Set(records.filter(r => r.date).map(r => r.date.slice(0, 7)))].sort();
+        detected.push({ name: input.manual ? input.file || '수기 기록' : input.name, slot: input.slot, type, status, detail, count: records.length, months });
+      };
       if (input.readError) {
         unreadableSlots.add(input.slot);
-        detected.push({ name: input.name, slot: input.slot, type: 'unreadable' });
+        note('unreadable', [], 'failed', input.readError);
         issues.push({ severity: input.slot === 'manager' || input.slot === 'monthly' ? 'error' : 'warning', code: '파일읽기', message: `${input.name} 파일을 읽지 못했습니다.`, detail: input.readError });
         continue;
       }
       if ('odtContent' in input) {
         const result = parseOdtContent(input.odtContent, input.classNo);
-        detected.push({ name: input.name, slot: input.slot, type: `odt-${result.type}` });
+        const otherClass = !result.records.length && input.classNo && parseOdtContent(input.odtContent).records.length;
+        note(result.type, result.records, otherClass ? 'otherClass' : result.type === 'generic' ? 'unsupported' : undefined);
         if (result.records.length) parsed.evidence.push(...result.records.map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: result.type })));
         else {
           unreadableSlots.add(input.slot);
@@ -333,7 +338,7 @@
       if ('pdfText' in input) {
         if (input.slot === 'official') {
           const records = parseOfficialText(input.pdfText, input.classNo);
-          detected.push({ name: input.name, slot: input.slot, type: records.length ? 'official-pdf' : 'pdf-unreadable' });
+          note('official', records);
           if (records.length) parsed.evidence.push(...records.map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: 'official' })));
           else {
             unreadableSlots.add(input.slot);
@@ -342,22 +347,25 @@
           continue;
         }
         const records = parseSummaryPdfText(input.pdfText);
-        detected.push({ name: input.name, slot: input.slot, type: records.length ? 'summary-pdf' : 'pdf-unreadable' });
+        note('summary', records);
         if (input.slot !== 'manager' || !records.length) issues.push({ severity: 'error', code: '기준파일형식', message: `${input.name}에서 출결업무 담당자 기준 집계를 읽지 못했습니다.`, detail: '학급별출결현황 표의 열 구조와 총계를 확인해 주세요. 읽지 못한 값을 0으로 간주하거나 학생별 집계 오류로 판단하지 않습니다.' });
         else parsed.summary.push(...records);
         continue;
       }
       if (input.manual) {
         const record = { no: studentNo(input.no), name: clean(input.name), date: date(input.date), category: clean(input.category), file: String(input.file || '').trim() || '수기 기록' };
-        detected.push({ name: record.file, slot: input.slot || 'manual', type: 'manual' });
         if (!record.name || !record.date || !LABELS[record.category]) {
+          note('manual', [], 'empty');
           issues.push({ severity: 'error', code: '수기기록형식', message: '수기 기록에 학생 이름·날짜·출결 구분을 모두 입력해 주세요.', detail: record.file });
-        } else parsed.evidence.push({ ...record, slot: input.slot || 'manual' });
+        } else {
+          note('manual', [record]);
+          parsed.evidence.push({ ...record, slot: input.slot || 'manual' });
+        }
         continue;
       }
       if (!/\.(xlsx?|csv)$/i.test(input.name)) {
         unreadableSlots.add(input.slot);
-        detected.push({ name: input.name, slot: input.slot, type: 'document' });
+        note('document', [], 'unsupported');
         issues.push({ severity: 'warning', code: '문서확인', message: `${input.name}은 업로드되었지만 자동 표 대조 대상은 아닙니다.`, detail: 'PDF/HWP/HWPX/ODT 공문·체험학습 자료는 사람이 내용을 확인해 주세요.' });
         continue;
       }
@@ -365,19 +373,28 @@
       try { wb = XLSX.read(input.data, { type: 'array', cellDates: true }); }
       catch (e) {
         unreadableSlots.add(input.slot);
+        note('unreadable', [], 'failed', e.message);
         issues.push({ severity: input.slot === 'manager' || input.slot === 'monthly' ? 'error' : 'warning', code: '파일읽기', message: `${input.name} 파일을 열 수 없습니다.`, detail: e.message });
         continue;
       }
       const type = detect(wb, XLSX);
-      detected.push({ name: input.name, slot: input.slot, type });
       if (type === 'monthly') {
-        const result = parseMonthly(wb, XLSX); parsed.monthly.push(...result.records); issues.push(...result.warnings);
-      } else if (type === 'summary') parsed.summary.push(...parseSummary(wb, XLSX));
-      else if (evidenceChecks[type]) {
+        const result = parseMonthly(wb, XLSX);
+        note(type, result.records);
+        parsed.monthly.push(...result.records);
+        issues.push(...result.warnings);
+      } else if (type === 'summary') {
+        const records = parseSummary(wb, XLSX);
+        note(type, records);
+        parsed.summary.push(...records);
+      } else if (evidenceChecks[type]) {
         const records = evidenceChecks[type](wb, XLSX, input.classNo);
+        const otherClass = !records.length && input.classNo && evidenceChecks[type](wb, XLSX).length;
+        note(type, records, otherClass ? 'otherClass' : undefined);
         parsed.evidence.push(...records.map(r => ({ ...r, file: input.name, slot: input.slot, sourceType: type })));
       } else {
         unreadableSlots.add(input.slot);
+        note(type, [], 'unsupported');
         issues.push({ severity: 'warning', code: '형식미지원', message: `${input.name}에서 비교 가능한 표를 찾지 못했습니다.`, detail: '올바른 출결 자료인지 확인해 주세요.' });
       }
     }
@@ -434,8 +451,23 @@
         unverified.get(key).count++;
       }
     }
-    for (const { code, label, month, count } of unverified.values()) {
-      issues.push({ severity: 'warning', code, message: `${month} ${label} ${count}건 대조 보류`, detail: '해당 월의 대조 자료가 없거나 읽지 못한 파일이 있습니다. 업로드한 자료를 확인해 주세요.' });
+    for (const { code, label, month, count, slots } of unverified.values()) {
+      const related = detected.filter(file => slots.some(slot => EVIDENCE_TYPES[slot].includes(file.type)) ||
+        (file.status !== 'read' && slots.includes(file.slot)));
+      const descriptions = [];
+      const readableMonths = [...new Set(related.flatMap(file => file.months))].sort();
+      if (!related.length) descriptions.push('이 항목에 해당하는 증빙 파일이 올라와 있지 않습니다.');
+      if (readableMonths.length && !readableMonths.includes(month)) descriptions.push(`읽힌 증빙의 출결 월은 ${readableMonths.join(', ')}입니다.`);
+      for (const [status, message] of [
+        ['failed', '열 수 없는 파일'],
+        ['unsupported', '자동 대조 형식을 찾지 못한 파일'],
+        ['otherClass', '다른 학급 기록만 있는 파일'],
+        ['empty', '선택한 반에서 대조할 출결 기록을 찾지 못한 파일']
+      ]) {
+        const names = related.filter(file => file.status === status).map(file => file.name);
+        if (names.length) descriptions.push(`${message} — ${names.join(', ')}.`);
+      }
+      issues.push({ severity: 'warning', code, displayCode: '증빙대조보류', message: `${month} ${label} ${count}건 대조 보류`, detail: descriptions.join(' ') });
     }
     if (!unreadableSlots.has('monthly')) for (const r of evidenceMap.values()) {
       if (!requiresParentNice(r) || !baselineMonths.has(r.date.slice(0, 7)) || parsed.monthly.some(m => isMatch(m, r))) continue;

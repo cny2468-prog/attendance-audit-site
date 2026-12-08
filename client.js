@@ -149,10 +149,19 @@ async function extractOdtContent(file) {
 function renderResults() {
   const s = lastResult.stats;
   $('summaryCards').innerHTML = `<div class="summary-card"><small>업무자용 상세 기록</small><b>${s.monthly}건</b></div><div class="summary-card"><small>대조 신고 기록</small><b>${s.evidence}건</b></div><div class="summary-card error"><small>발견된 오류</small><b>${s.errors}건</b></div><div class="summary-card ${s.errors ? '' : 'ok'}"><small>확인 필요</small><b>${s.warnings}건</b></div>`;
+  const fileTypes = { summary: '기준 집계', monthly: '월별 상세', absence: '결석 신고서', movement: '지각·조퇴·결과 신고서', experience: '체험학습', official: '출석인정 공문' };
+  const fileStatuses = { failed: '파일 열기 실패', empty: '읽힌 대조 기록 0건', unsupported: '자동 대조 양식 미확인', otherClass: '다른 학급 기록만 있음' };
+  $('fileResults').innerHTML = lastResult.detected.filter(file => file.type !== 'manual').map(file => {
+    const kind = fileTypes[file.type] || SLOT_INFO[file.slot]?.[0] || '출결 자료';
+    const read = file.type === 'summary' ? `학생 ${file.count}명 읽음` : `${file.count}건 읽음`;
+    const status = fileStatuses[file.status] || read;
+    const information = [kind, status, file.months.join(', '), file.detail].filter(Boolean).join(' · ');
+    return `<li><strong>${escapeHtml(file.name)}</strong><span>${escapeHtml(information)}</span></li>`;
+  }).join('');
   document.querySelectorAll('.filter').forEach(btn => btn.classList.toggle('active', btn.dataset.filter === currentFilter));
   const issues = lastResult.issues.filter(i => currentFilter === 'all' || i.severity === currentFilter);
   const emptyMessage = currentFilter === 'error' ? '오류가 없습니다' : currentFilter === 'warning' ? '확인 필요 항목이 없습니다' : '점검 항목에서 차이를 찾지 못했습니다';
-  $('issueList').innerHTML = issues.length ? issues.map(i => `<article class="issue ${i.severity}"><span class="badge">${i.severity === 'error' ? '오류' : '확인 필요'}</span><div><strong>${escapeHtml(i.message)}</strong><p>${escapeHtml(i.detail)}</p></div><code>${escapeHtml(i.code)}</code></article>`).join('') : `<div class="empty"><b>${emptyMessage}</b></div>`;
+  $('issueList').innerHTML = issues.length ? issues.map(i => `<article class="issue ${i.severity}"><span class="badge">${i.severity === 'error' ? '오류' : '확인 필요'}</span><div><strong>${escapeHtml(i.message)}</strong><p>${escapeHtml(i.detail)}</p></div><code>${escapeHtml(i.displayCode || i.code)}</code></article>`).join('') : `<div class="empty"><b>${emptyMessage}</b></div>`;
 }
 
 function autoSlot(file) {
@@ -208,7 +217,7 @@ $('dropZone').ondragover = e => { e.preventDefault(); $('dropZone').classList.ad
 $('dropZone').ondragleave = () => $('dropZone').classList.remove('drag');
 $('dropZone').ondrop = e => { e.preventDefault(); $('dropZone').classList.remove('drag'); addAuto([...e.dataTransfer.files]); };
 $('csvBtn').onclick = () => {
-  const rows = [['수준','오류유형','내용','상세'], ...lastResult.issues.map(i => [i.severity === 'error' ? '오류' : '확인 필요', i.code, i.message, i.detail])];
+  const rows = [['수준','오류유형','내용','상세'], ...lastResult.issues.map(i => [i.severity === 'error' ? '오류' : '확인 필요', i.displayCode || i.code, i.message, i.detail])];
   const csv = '\ufeff' + rows.map(r => r.map(v => `"${String(v || '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' })); a.download = `2학년_${activeClass}반_출결오류.csv`; a.click(); URL.revokeObjectURL(a.href);
 };
